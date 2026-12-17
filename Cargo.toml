@@ -1,0 +1,31 @@
+[package]
+name = "reeltext"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+dirs = "6"
+sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["blocking","json","native-tls"] }
+tempfile = "3"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+rfd = "0.15"
+whisper-rs = "0.16.0"
+
+[features]
+vulkan = ["whisper-rs/vulkan"]
+cuda = ["whisper-rs/cuda"]
+metal = ["whisper-rs/metal"]
+
+[profile.dev]
+debug = 0
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", features = ["async-secret-service","async-io","crypto-rust"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+keyring = { version = "3.6", features = ["apple-native","windows-native"] }
