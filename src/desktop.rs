@@ -433,6 +433,67 @@ impl eframe::App for Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/m1a")
+            .join(name)
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            _ => {}
+        }
+    }
+
+    fn frame(ctx: &egui::Context, studio: &mut Studio, events: Vec<egui::Event>) -> Vec<String> {
+        let out = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.editor(ui));
+            },
+        );
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn replace_cue(ctx: &egui::Context, studio: &mut Studio, cue: usize, text: &str) {
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("cue", cue))));
+        frame(
+            ctx,
+            studio,
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+                egui::Event::Text(text.into()),
+            ],
+        );
+    }
+
+    fn deliver(studio: &mut Studio, done: Done) {
+        let (send, recv) = mpsc::channel();
+        studio.task = Some(recv);
+        send.send(Ok(done)).unwrap();
+        studio.poll();
+    }
+
     #[test]
     fn edit_filtered_cue() {
         let ctx = egui::Context::default();
@@ -465,5 +526,89 @@ mod tests {
         assert!(studio.dirty);
         assert_eq!(studio.draft.english[0], "First");
         assert!(studio.draft.english[1].contains('!'));
+    }
+
+    #[test]
+    fn search_edit_save_reopen_and_second_edit() -> Result<()> {
+        let source_path = fixture("source.srt");
+        let draft_path = fixture("english.srt");
+        let source_text = fs::read_to_string(&source_path)?;
+        let draft_text = fs::read_to_string(&draft_path)?;
+        let (times, original) = parse(&source_text)?;
+        let (draft_times, english) = parse(&draft_text)?;
+        assert_eq!(times, draft_times);
+        let dir = tempfile::tempdir()?;
+        let mut studio = Studio {
+            input: Some(fixture("multi-audio.mkv")),
+            source: Some(source_path),
+            draft: Draft {
+                times: times.clone(),
+                original,
+                english,
+            },
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+
+        studio.search = "two".into();
+        let shown = frame(&ctx, &mut studio, vec![]);
+        assert!(shown.iter().any(|t| t.contains("Fixture line two.")));
+        assert!(shown.iter().any(|t| t.contains("フィクスチャ行二")));
+        assert!(!shown.iter().any(|t| t.contains("Fixture line one.")));
+
+        replace_cue(&ctx, &mut studio, 1, "First corrected line.");
+        assert!(studio.dirty);
+        assert_eq!(studio.draft.english[0], "Fixture line one.");
+        assert_eq!(studio.draft.english[1], "First corrected line.");
+        assert_eq!(studio.draft.times, times);
+
+        let rendered = video::render(&studio.draft.times, &studio.draft.english)?;
+        let saved = dir.path().join("draft.en.srt");
+        video::save(&saved, &rendered)?;
+        assert!(video::save(&saved, &rendered).is_err());
+        deliver(&mut studio, Done::Saved(saved.clone()));
+        assert!(!studio.dirty);
+
+        let saved_text = fs::read_to_string(&saved)?;
+        let (saved_times, saved_english) = parse(&saved_text)?;
+        assert_eq!(saved_times, times);
+        assert_eq!(saved_english[1], "First corrected line.");
+        let reopened = Draft {
+            times: saved_times.clone(),
+            original: parse(&source_text)?.1,
+            english: saved_english,
+        };
+        deliver(&mut studio, Done::Ready(reopened, false));
+        assert!(!studio.dirty);
+        assert!(studio.search.is_empty());
+        assert_eq!(studio.draft.times, times);
+        assert_eq!(studio.draft.english[1], "First corrected line.");
+
+        let all = frame(&ctx, &mut studio, vec![]);
+        for text in [
+            "Fixture line one.",
+            "First corrected line.",
+            "フィクスチャ行一",
+            "フィクスチャ行二",
+        ] {
+            assert!(all.iter().any(|t| t.contains(text)), "missing {text}");
+        }
+
+        studio.search = "行二".into();
+        let filtered = frame(&ctx, &mut studio, vec![]);
+        assert!(filtered.iter().any(|t| t.contains("フィクスチャ行二")));
+        assert!(filtered.iter().any(|t| t.contains("First corrected line.")));
+        assert!(!filtered.iter().any(|t| t.contains("Fixture line one.")));
+
+        replace_cue(&ctx, &mut studio, 1, "Second corrected line.");
+        assert!(studio.dirty);
+        assert_eq!(studio.draft.english[0], "Fixture line one.");
+        assert_eq!(studio.draft.english[1], "Second corrected line.");
+        assert_eq!(studio.draft.times, times);
+        let latest = video::render(&studio.draft.times, &studio.draft.english)?;
+        assert!(latest.contains("Second corrected line."));
+        assert!(!latest.contains("First corrected line."));
+        assert_eq!(saved_text, fs::read_to_string(&saved)?);
+        Ok(())
     }
 }
