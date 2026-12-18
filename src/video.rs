@@ -107,6 +107,78 @@ pub fn export(
 mod tests {
     use super::*;
 
+    fn fixture(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/m1a")
+            .join(name)
+    }
+
+    fn probe(path: &Path) -> Result<Vec<Value>> {
+        let out = Command::new("ffprobe")
+            .args(["-v", "error", "-show_streams", "-of", "json"])
+            .arg(path)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let info: Value = serde_json::from_slice(&out.stdout)?;
+        Ok(info["streams"].as_array().cloned().context("No streams")?)
+    }
+
+    fn stream_hash(path: &Path, map: &str) -> Result<String> {
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args([
+                "-map",
+                map,
+                "-c",
+                "copy",
+                "-f",
+                "streamhash",
+                "-hash",
+                "sha256",
+                "-",
+            ])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "stream hash failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    }
+
+    fn audio_hashes(path: &Path) -> Result<Vec<String>> {
+        let count = probe(path)?
+            .iter()
+            .filter(|stream| stream["codec_type"] == "audio")
+            .count();
+        (0..count)
+            .map(|index| stream_hash(path, &format!("0:a:{index}")))
+            .collect()
+    }
+
+    fn frame(path: &Path, at: &str) -> Result<Vec<u8>> {
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-ss", at, "-i"])
+            .arg(path)
+            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "frame extraction failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(out.stdout)
+    }
+
+    fn visible(frame: &[u8]) -> bool {
+        frame.iter().any(|pixel| *pixel > 100)
+    }
+
     #[test]
     fn review_roundtrip() -> Result<()> {
         let (times, mut lines) = parse("1\n00:00:00,000 --> 00:00:01,000\nOld\n")?;
@@ -226,6 +298,142 @@ mod tests {
             );
         }
         assert_eq!(source, fs::read(input)?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libass, libx264, and ffprobe"]
+    fn multi_track_draft_export_acceptance() -> Result<()> {
+        let input = fixture("multi-audio.mkv");
+        let source_path = fixture("source.srt");
+        let draft_path = fixture("english.srt");
+        let source_text = fs::read_to_string(&source_path)?;
+        let draft_text = fs::read_to_string(&draft_path)?;
+        let input_bytes = fs::read(&input)?;
+        let input_streams = probe(&input)?;
+        assert_eq!(
+            input_streams
+                .iter()
+                .filter(|stream| stream["codec_type"] == "audio")
+                .count(),
+            2
+        );
+        let input_audio = audio_hashes(&input)?;
+        assert_eq!(input_audio.len(), 2);
+        let input_video = stream_hash(&input, "0:v:0")?;
+
+        let (source_times, source_lines) = parse(&source_text)?;
+        let (draft_times, mut draft_lines) = parse(&draft_text)?;
+        assert_eq!(source_times, draft_times);
+        assert_eq!(source_lines.len(), draft_lines.len());
+
+        // Search the prepared English draft for cue 2, then correct it.
+        let cue = draft_lines
+            .iter()
+            .position(|line| line.to_lowercase().contains("two"))
+            .context("No draft cue contains 'two'")?;
+        assert_eq!(cue, 1);
+        draft_lines[cue] = "First corrected line.".into();
+
+        // Save the draft, reject an occupied destination, and reopen with the source SRT.
+        let dir = tempfile::tempdir()?;
+        let saved = dir.path().join("first.srt");
+        let first_srt = render(&draft_times, &draft_lines)?;
+        save(&saved, &first_srt)?;
+        assert!(save(&saved, &first_srt).is_err());
+        let saved_text = fs::read_to_string(&saved)?;
+        let (reopened_times, mut reopened_lines) = parse(&saved_text)?;
+        assert_eq!(reopened_times, source_times);
+        assert_eq!(parse(&source_text)?.1, source_lines);
+        assert_eq!(reopened_lines[cue], "First corrected line.");
+        assert_eq!(reopened_lines[0], draft_lines[0]);
+
+        // Edit again without saving, then export the latest unsaved text.
+        reopened_lines[cue] = "Second corrected line.".into();
+        let latest_srt = render(&reopened_times, &reopened_lines)?;
+        assert!(latest_srt.contains("Second corrected line."));
+        assert!(!latest_srt.contains("First corrected line."));
+        assert_eq!(reopened_times, source_times);
+        assert_eq!(saved_text, fs::read_to_string(&saved)?);
+
+        let selectable = dir.path().join("selectable.mkv");
+        let burn = dir.path().join("burn.mkv");
+        let control = dir.path().join("control.mkv");
+        let options = settings::Export::default();
+        export(&input, &selectable, &latest_srt, false, &options)?;
+        export(&input, &burn, &latest_srt, true, &options)?;
+        export(&input, &control, &first_srt, true, &options)?;
+        assert!(export(&input, &selectable, &latest_srt, false, &options).is_err());
+        assert!(export(&input, &burn, &latest_srt, true, &options).is_err());
+        assert_eq!(input_bytes, fs::read(&input)?);
+
+        // Selectable: video copied, both source audio tracks intact, English SRT
+        // default and tagged eng, original timings and the second correction.
+        let streams = probe(&selectable)?;
+        assert_eq!(streams.len(), 4);
+        let audio: Vec<_> = streams
+            .iter()
+            .filter(|stream| stream["codec_type"] == "audio")
+            .collect();
+        assert_eq!(audio.len(), 2);
+        let source_audio: Vec<_> = input_streams
+            .iter()
+            .filter(|stream| stream["codec_type"] == "audio")
+            .collect();
+        for (before, after) in source_audio.iter().zip(&audio) {
+            assert_eq!(before["codec_name"], after["codec_name"]);
+            assert_eq!(before["tags"]["language"], after["tags"]["language"]);
+            assert_eq!(before["tags"]["title"], after["tags"]["title"]);
+        }
+        assert_eq!(audio_hashes(&selectable)?, input_audio);
+        assert_eq!(stream_hash(&selectable, "0:v:0")?, input_video);
+        let subtitles: Vec<_> = streams
+            .iter()
+            .filter(|stream| stream["codec_type"] == "subtitle")
+            .collect();
+        assert_eq!(subtitles.len(), 1);
+        assert_eq!(subtitles[0]["tags"]["language"], "eng");
+        assert_eq!(subtitles[0]["tags"]["title"], "English");
+        assert_eq!(subtitles[0]["disposition"]["default"], 1);
+        let extracted = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&selectable)
+            .args(["-map", "0:s:0", "-f", "srt", "-"])
+            .output()?;
+        assert!(extracted.status.success());
+        let (out_times, out_lines) = parse(&String::from_utf8(extracted.stdout)?)?;
+        assert_eq!(out_times, source_times);
+        assert_eq!(out_lines, reopened_lines);
+
+        // Burned-in: no separate subtitle stream, both audio tracks intact, text
+        // only in the cue windows, and cue 2 changes from the first correction.
+        let burned = probe(&burn)?;
+        assert_eq!(burned.len(), 3);
+        assert_eq!(
+            burned
+                .iter()
+                .filter(|stream| stream["codec_type"] == "subtitle")
+                .count(),
+            0
+        );
+        assert_eq!(burned[0]["codec_type"], "video");
+        assert_eq!(burned[0]["codec_name"], "h264");
+        assert_eq!(audio_hashes(&burn)?, input_audio);
+
+        let cue_one = frame(&burn, "0.75")?;
+        let gap_one = frame(&burn, "1.25")?;
+        let cue_two = frame(&burn, "1.6")?;
+        let gap_two = frame(&burn, "1.95")?;
+        assert_eq!(cue_one.len(), 320 * 240);
+        assert!(!visible(&frame(&burn, "0.1")?));
+        assert!(!visible(&gap_one));
+        assert!(visible(&cue_one));
+        assert!(visible(&cue_two));
+        assert!(!visible(&gap_two));
+        assert_eq!(frame(&control, "0.75")?, cue_one);
+        assert_eq!(frame(&control, "1.95")?, gap_two);
+        assert!(visible(&frame(&control, "1.6")?));
+        assert_ne!(frame(&control, "1.6")?, cue_two);
         Ok(())
     }
 }
